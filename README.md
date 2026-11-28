@@ -37,6 +37,19 @@ Triggered by "quick council". Runs one read-only council round and returns a ver
 
 The intent statement, the judgment buckets and the agreement map follow the `interrogate` skill in [open-pstack](https://github.com/ericlitman/open-pstack) (MIT).
 
+### refine
+
+Triggered by "refine". Improves a plan, design doc, idea or concept with three models from different providers:
+
+1. Each model critiques it blind.
+2. The coordinator applies what they agree on.
+3. A second round covers only the contested items. Each item is asked as a factual claim to confirm or refute, a choice between two options, or a judgment with reasons.
+4. The coordinator edits the input once. Answers to the author's own questions go back to the author as recommendations.
+
+- [`SKILL.md`](skills/refine/SKILL.md): the procedure and item types.
+- [`prompts.md`](skills/refine/prompts.md): the reviewer and verifier prompts.
+- [`docs/research/refine-research.md`](docs/research/refine-research.md): the published research on multi-model debate, critique and judging, including 2026 frontier-model studies. It shows how that research shaped each design choice and how strong the evidence is, plus the skill's own small experiments.
+
 ## Install
 
 ```sh
