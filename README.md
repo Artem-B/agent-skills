@@ -21,6 +21,14 @@ Findings from benchmark runs (mock CI and build logs, 120 runs, list prices). Th
 - **Waiting matters more than the model:** Sol polling `task_status` took 16 requests and ~500k tokens per job; blocking in one `delegate_task` call (`mode: "wait"`) took 2–3. Claude Code callers end their turn and are woken by T3.
 - **Cost of doing it yourself in a big session:** a 4-call watch job costs about calls × context × cache-read price. At 520k context that's $0.48 per job with Opus, against $0.11 at 53k.
 
+### council
+
+Triggered by "council". Runs three reviewers in parallel, one flagship model from each of three providers (default Claude Opus, GPT Sol, Gemini 4 Neon). Each one works in its own T3 worktree. The coordinator triages each result as it arrives and hands fixes to an implementation subagent. Review rounds repeat until every reviewer is satisfied, and the coordinator keeps scope from growing. The scores for each round go in the PR description.
+
+- [`SKILL.md`](skills/council/SKILL.md): the whole procedure.
+
+Adapted from the council skill in Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/council) (MIT, see [`skills/council/LICENSE`](skills/council/LICENSE)). Changes from the original: reviewers run in isolated worktrees, a dedicated subagent applies fixes, and the default Gemini model is Gemini 4 Neon.
+
 ## Install
 
 ```sh
@@ -33,4 +41,4 @@ Then add [`snippets/global-instructions.md`](snippets/global-instructions.md) to
 
 ## License
 
-Apache 2.0
+Apache 2.0, except `skills/council`, which is MIT (adapted from tstack).
