@@ -29,6 +29,14 @@ Triggered by "council". Runs three reviewers in parallel, one flagship model fro
 
 Adapted from the council skill in Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/council) (MIT, see [`skills/council/LICENSE`](skills/council/LICENSE)). Changes from the original: reviewers run in isolated worktrees, a dedicated subagent applies fixes, and the default Gemini model is Gemini 4 Neon.
 
+### quick-council
+
+Triggered by "quick council". Runs one read-only council round and returns a verdict instead of fixing anything. The coordinator states the intent, sends the same prompt to all three delegates, and sorts every finding into Act on, Consider, Noted or Dismissed, noting which models raised it. The reply ends with an agreement map and an offer to run the full `council` on the Act-on items.
+
+- [`SKILL.md`](skills/quick-council/SKILL.md): the procedure. It defers to `council` for choosing and dispatching delegates.
+
+The intent statement, the judgment buckets and the agreement map follow the `interrogate` skill in [open-pstack](https://github.com/ericlitman/open-pstack) (MIT).
+
 ## Install
 
 ```sh
