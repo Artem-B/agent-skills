@@ -83,7 +83,8 @@ Read exactly: <RUN>/input.md (original), <RUN>/charter.md, <RUN>/revision.md, <R
 
 For each change-log entry marked applied: `fixed` | `not fixed` | `partly`, with a quote from the revision.
 Then: does any edit break the charter's intent or a `keep` item? Quote the passage, or say none.
-Then: any new blocker the revision introduced, or none. Report blockers only; they go to the author.
+The `keep` items from round 1: <KEEP>.
+Then: any new blocker the revision introduced, or none, with a quote showing whether the edit or the original caused it.
 
 Write <RUN>/verify.md, under 500 words. Edit no other file. Reply with the path and a one-line verdict.
 ```

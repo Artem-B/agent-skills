@@ -31,12 +31,12 @@ The skill returns the input improved, not replaced. It differs from `council`, w
 2. **Round 1: blind critique (3 calls).** Every reviewer gets the same prompt: the round-1 prompt in [prompts.md](prompts.md), with the input and the charter, and no conversation history or persona. *Done when:* all three `r1/` files are in.
 
 3. **Triage (0 calls).** Merge the findings into items with stable IDs. Then write `slate.md`, sorting each item into one of these buckets:
-   - **Applied directly:** raised by two or more reviewers with no conflict.
-   - **Single source:** low- or medium-severity findings raised by one reviewer that you can check against the input text. The editor applies them if they hold, tagged `single source`. A finding that needs an outside source to settle, such as a citation, goes to round 2 as a `claim`.
-   - **To the author:** answers to questions the author asked, and cuts of anything the author included. These are recommendations, even when unanimous.
+   - **Applied directly:** raised by two or more reviewers with no conflict. Apply the part they share; details only one of them gave follow the single-source rule.
+   - **Single source:** low- or medium-severity findings raised by one reviewer that you can check against the input text or the repo. The editor applies them if they hold, tagged `single source`. A finding that needs an outside source to settle, such as a citation, goes to round 2 as a `claim`.
+   - **To the author:** answers to questions the author asked, and cuts of anything the author included. These are recommendations, even when unanimous. If reviewers split on one, also put it in round 2 (usually as a `judgment`); its outcome is still a recommendation.
    - **Round 2:** direct conflicts, premise challenges, and single-reviewer findings that are high severity, change scope or design, or that you can't check yourself. Give each one a type from "Item types" below. Cap the slate at 6 items, ranked by severity, and send the overflow to open decisions.
 
-   Show no counts and no model names in the slate. Write each `crux` card with both options argued at equal length, in the same voice. A card that argues one side harder sways the verdict. On `judgment` cards, give each round-1 position with its reason, labelled only A, B, C. Shuffle the order of options and positions differently for each reviewer, since order shifts verdicts. Write one copy per reviewer as `slate-<slot>.md`, and record each copy's order in the key file so you can decode the answers.
+   Show no counts and no model names in the slate. Write each `crux` card with both options argued at equal length, in the same voice. A card that argues one side harder sways the verdict. On `judgment` cards, give each round-1 position with its reason, labelled only A, B, C. Shuffle the order of options and positions differently for each reviewer, since order shifts verdicts; when there are fewer orders than reviewers, vary them as much as you can. Write one copy per reviewer as `slate-<slot>.md`, and record each copy's order in the key file so you can decode the answers.
 
    *Done when:* every round-1 finding is in exactly one bucket. If the round-2 slate is empty, skip to step 5.
 
@@ -49,9 +49,10 @@ The skill returns the input improved, not replaced. It differs from `council`, w
 
 5. **Edit (0 calls).** Write `revision.md`.
    - Apply what the slate and round 2 support.
-   - Make minimal edits, keep the author's structure, voice and format, and add nothing nobody asked for.
+   - Make minimal edits, keep the author's structure, voice and format, and add nothing nobody asked for. Keep the revision near the original's length, under about 1.5×; reasons and evidence go in the change log, not the document.
+   - When a settled finding needs a design choice no reviewer made, such as a new command or a default rule, don't invent it. Add the smallest placeholder and list the choice as an open decision.
    - Decide on evidence and reasons. A change of stance counts only with a new reason, and a headcount never does.
-   - Treat close calls as low confidence. An item with split verdicts, mostly `cannot tell`, an `open tradeoff`, an `undetermined` judgment, or confidence of 2 or below goes to open decisions, not into an edit.
+   - Treat close calls as low confidence. An item with split verdicts, mostly `cannot tell`, an `open tradeoff`, an `undetermined` judgment, or confidence of 2 or below goes to open decisions, not into an edit. A 2–1 `crux` is a split unless one side is clearly better argued; then apply it and log the dissent as an open decision.
    - Escalate premise and value splits as open decisions; never fake agreement.
 
    Also write `changelog.md`: one line per edit as ID → change, then a list of rejected items, ID → reason.
@@ -59,9 +60,9 @@ The skill returns the input improved, not replaced. It differs from `council`, w
    *Done when:* every slate item is applied, rejected with a reason, or listed as an open decision.
 
 6. **Verify (0 or 1 call).** Run this when edits interact, restructure the document, or touch a constraint or a `keep` item. Skip it for local wording changes, or when the user asks for a quick run.
-   - One reviewer from a provider other than yours runs the verify prompt in [prompts.md](prompts.md).
-   - A `not fixed`, `partly` or broken `keep` gets one repair pass from you.
-   - A new blocker goes to open decisions and starts nothing.
+   - One reviewer from a provider other than yours runs the verify prompt in [prompts.md](prompts.md), with the union of the round-1 `keep` lists. If that model is unavailable, use another from a provider other than yours; if none is, skip verify and say so in the report.
+   - A `not fixed`, `partly`, broken `keep`, or a blocker your own edit introduced gets one repair pass from you.
+   - A blocker that was already in the original goes to open decisions and starts nothing.
 
 7. **Report.** Give the author:
    - the revision, as a diff against the original if the input is a file;
