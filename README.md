@@ -50,6 +50,15 @@ Triggered by "refine". Improves a plan, design doc, idea or concept with three m
 - [`prompts.md`](skills/refine/prompts.md): the reviewer and verifier prompts.
 - [`docs/research/refine-research.md`](docs/research/refine-research.md): the published research on multi-model debate, critique and judging, including 2026 frontier-model studies. It shows how that research shaped each design choice and how strong the evidence is, plus the skill's own small experiments.
 
+### babysit-pr
+
+Watches a pull request through CI and review bots until it is ready to merge. In T3 Code it uses `watch_pull_request`; elsewhere it uses the bundled `pr-wait` script, which prints one line per real event (a failed check, a new comment, the base moving under the PR) so a monitor wakes the agent only when something happened. It also covers verifying bot findings, keeping review rounds from growing the PR, and the checks to run before a merge.
+
+- [`SKILL.md`](skills/babysit-pr/SKILL.md): the procedure.
+- [`scripts/pr-wait`](skills/babysit-pr/scripts/pr-wait): the watcher (Python 3 and `gh`).
+
+Copied unchanged from Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/babysit-pr) (MIT, see [`skills/babysit-pr/LICENSE`](skills/babysit-pr/LICENSE)).
+
 ## Install
 
 ```sh
@@ -62,4 +71,4 @@ Then add [`snippets/global-instructions.md`](snippets/global-instructions.md) to
 
 ## License
 
-Apache 2.0, except `skills/council`, which is MIT (adapted from tstack).
+Apache 2.0, except `skills/council` and `skills/babysit-pr`, which are MIT (from tstack).
