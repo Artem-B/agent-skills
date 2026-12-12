@@ -59,6 +59,20 @@ Watches a pull request through CI and review bots until it is ready to merge. In
 
 Copied unchanged from Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/babysit-pr) (MIT, see [`skills/babysit-pr/LICENSE`](skills/babysit-pr/LICENSE)).
 
+### limit-reset
+
+Inspects banked Codex and Claude rate-limit reset credits, redeems credits about to expire, and documents the two-stage T3 scheduled-task pattern (daily dry-run watcher scheduling a one-shot redemption 10 minutes before expiry). Dry-run by default; requires `--apply` and explicit expiry/usage guards before redeeming.
+
+- [`SKILL.md`](skills/limit-reset/SKILL.md): usage, safety guards, and T3 watcher setup.
+- [`bin/limit-reset`](bin/limit-reset): zero-dependency Python 3 CLI (Codex via `codex app-server` JSON-RPC, Claude via Anthropic's OAuth HTTP API).
+- [`bin/test_limit_reset.py`](bin/test_limit_reset.py): mocked unit tests.
+
+## Tools (`bin/`)
+
+Standalone CLI tools linked into `~/.local/bin/` by `./install.sh`:
+
+- [`bin/limit-reset`](bin/limit-reset): inspect and safely redeem expiring Codex/Claude banked rate-limit resets.
+
 ## Install
 
 ```sh

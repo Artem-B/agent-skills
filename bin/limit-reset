@@ -1,0 +1,1007 @@
+#!/usr/bin/env python3
+"""Check and optionally redeem expiring Codex and Claude banked rate-limit resets.
+
+Dry-run is the default: nothing is redeemed unless ``--apply`` is explicitly passed.
+Only banked credits that:
+  1. have an explicit future expiration timestamp within ``--within`` (default 30m),
+  2. are currently available and usable, and
+  3. cover a usage window with at least ``--min-used`` percent used (default 1%)
+are considered eligible for redemption.
+
+Providers:
+  - Codex: queries and redeems via ``codex app-server`` JSON-RPC over stdio
+    (``account/rateLimits/read`` and ``account/rateLimitResetCredit/consume``).
+  - Claude: queries and redeems via Anthropic's OAuth usage/reset HTTP API using
+    ``~/.claude/.credentials.json`` and ``~/.claude.json`` (Linux/file-backed OAuth).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+CLAUDE_API_BASE = "https://api.anthropic.com"
+CLAUDE_PROGRAM = "cedar_ember"
+CLAUDE_DEFAULT_VERSION = "2.1.346"
+CLAUDE_GRANT_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+CLAUDE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# Fixed namespace for deterministic UUIDv5 idempotency keys.
+IDEMPOTENCY_NAMESPACE = uuid.UUID("9c5d3a72-4c1b-4f88-a761-3f2b6a1e84d0")
+
+DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([smhd])", re.IGNORECASE)
+DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+CLAUDE_RESET_LABELS = {
+    "session": "5-hour reset",
+    "weekly": "Weekly reset",
+    "fable": "Fable reset",
+    "full": "Full reset",
+}
+
+
+class ProviderError(RuntimeError):
+    """Error raised when probing or redeeming with a provider fails."""
+
+
+@dataclass(frozen=True)
+class ResetCandidate:
+    provider: str
+    credit_id: str
+    label: str
+    status: str
+    expires_at: datetime | None
+    usable_now: bool
+    used_percent: float | None
+    scope_key: str
+    ineligible_reason: str | None = None
+    resets_left: int = 1
+
+
+@dataclass(frozen=True)
+class CreditDecision:
+    provider: str
+    credit_id: str
+    label: str
+    expires_at: str | None
+    remaining_seconds: int | None
+    used_percent: float | None
+    action: str  # keep | ineligible | would_redeem | redeemed | skipped_after_reset | not_redeemed | error
+    reason: str
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderReport:
+    provider: str
+    ok: bool
+    decisions: list[CreditDecision]
+    error: str | None = None
+
+
+class ProviderBackend(Protocol):
+    name: str
+
+    def list_candidates(self, now: datetime) -> list[ResetCandidate]: ...
+
+    def redeem(self, candidate: ResetCandidate) -> str: ...
+
+
+def parse_duration(raw: str) -> timedelta:
+    """Parse a positive duration such as '30m', '1h30m', '2d', or integer seconds."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("duration must not be empty")
+    if text.isdigit():
+        seconds = int(text)
+    else:
+        pos = 0
+        seconds = 0
+        for match in DURATION_TOKEN_RE.finditer(text):
+            if match.start() != pos:
+                raise ValueError(f"invalid duration: {raw!r}")
+            seconds += int(match.group(1)) * DURATION_UNITS[match.group(2).lower()]
+            pos = match.end()
+        if pos != len(text):
+            raise ValueError(f"invalid duration: {raw!r}")
+    if seconds <= 0:
+        raise ValueError("duration must be positive")
+    return timedelta(seconds=seconds)
+
+
+def parse_iso_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp with an explicit timezone offset into UTC."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_epoch_seconds_utc(raw: Any) -> datetime | None:
+    """Parse a positive Unix epoch timestamp in seconds into UTC."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if raw <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(raw, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def format_duration(seconds: int) -> str:
+    """Format a duration in seconds as a compact human-readable string."""
+    sign = "-" if seconds < 0 else ""
+    rem = abs(seconds)
+    days, rem = divmod(rem, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if not parts or (days == 0 and hours == 0 and secs):
+        parts.append(f"{secs}s")
+    return sign + " ".join(parts)
+
+
+def format_local_time(dt: datetime | None) -> str:
+    if dt is None:
+        return "none"
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def deterministic_idempotency_key(provider: str, *parts: str) -> str:
+    return str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, ":".join((provider, *parts))))
+
+
+def evaluate_and_run(
+    backend: ProviderBackend,
+    *,
+    now: datetime,
+    within: timedelta,
+    min_used: float,
+    apply: bool,
+) -> ProviderReport:
+    """Inspect a provider's banked resets and optionally redeem expiring eligible ones."""
+    try:
+        candidates = backend.list_candidates(now)
+    except Exception as exc:  # noqa: BLE001 - isolate provider failures
+        return ProviderReport(provider=backend.name, ok=False, decisions=[], error=str(exc))
+
+    # Sort earliest expiry first; credits without expiry go last.
+    ordered = sorted(
+        candidates,
+        key=lambda c: (
+            c.expires_at is None,
+            c.expires_at.timestamp() if c.expires_at is not None else float("inf"),
+            c.credit_id,
+        ),
+    )
+
+    decisions: list[CreditDecision] = []
+    redeemed_scopes: set[str] = set()
+    had_error = False
+
+    for cand in ordered:
+        exp_iso = cand.expires_at.isoformat() if cand.expires_at is not None else None
+        delta_seconds = (
+            (cand.expires_at - now).total_seconds() if cand.expires_at is not None else None
+        )
+        remaining = (
+            (math.ceil(delta_seconds) if delta_seconds > 0 else int(delta_seconds))
+            if delta_seconds is not None
+            else None
+        )
+
+        def record(action: str, reason: str, outcome: str | None = None) -> None:
+            decisions.append(
+                CreditDecision(
+                    provider=cand.provider,
+                    credit_id=cand.credit_id,
+                    label=cand.label,
+                    expires_at=exp_iso,
+                    remaining_seconds=remaining,
+                    used_percent=cand.used_percent,
+                    action=action,
+                    reason=reason,
+                    outcome=outcome,
+                )
+            )
+
+        if cand.ineligible_reason is not None:
+            record("ineligible", cand.ineligible_reason)
+            continue
+        if not cand.usable_now or cand.resets_left <= 0:
+            record("ineligible", "not_usable_now")
+            continue
+        if cand.expires_at is None or delta_seconds is None:
+            record("keep", "no_expiry")
+            continue
+        if delta_seconds <= 0:
+            record("ineligible", "already_expired")
+            continue
+        if delta_seconds > within.total_seconds():
+            record("keep", "not_expiring_soon")
+            continue
+        if min_used > 0:
+            if cand.used_percent is None:
+                record("ineligible", "usage_unknown")
+                continue
+            if cand.used_percent < min_used:
+                record("keep", f"usage_below_min ({cand.used_percent:g}% < {min_used:g}%)")
+                continue
+        if cand.scope_key in redeemed_scopes:
+            record("skipped_after_reset", "window_already_reset_this_run")
+            continue
+
+        if not apply:
+            record("would_redeem", "expiring_within_window (dry-run)")
+            continue
+
+        try:
+            outcome = backend.redeem(cand)
+        except Exception as exc:  # noqa: BLE001 - report redemption failure cleanly
+            had_error = True
+            record("error", str(exc))
+            continue
+
+        if outcome == "reset":
+            redeemed_scopes.add(cand.scope_key)
+            record("redeemed", "expiring_within_window", outcome=outcome)
+        else:
+            record("not_redeemed", f"provider returned {outcome}", outcome=outcome)
+
+    return ProviderReport(provider=backend.name, ok=not had_error, decisions=decisions)
+
+
+# ---------------------------------------------------------------------------
+# Codex backend (`codex app-server` stdio JSON-RPC)
+# ---------------------------------------------------------------------------
+
+
+def codex_max_used_percent(rate_limits_result: dict[str, Any]) -> float | None:
+    """Return the max usedPercent across active Codex rate-limit windows."""
+    by_id = rate_limits_result.get("rateLimitsByLimitId")
+    snapshot = (
+        by_id.get("codex")
+        if isinstance(by_id, dict) and isinstance(by_id.get("codex"), dict)
+        else rate_limits_result.get("rateLimits")
+    )
+    if not isinstance(snapshot, dict):
+        return None
+    percents: list[float] = []
+    for key in ("primary", "secondary"):
+        window = snapshot.get(key)
+        if isinstance(window, dict):
+            used = window.get("usedPercent")
+            if isinstance(used, (int, float)) and not isinstance(used, bool):
+                percents.append(float(used))
+    individual = snapshot.get("individualLimit")
+    if isinstance(individual, dict):
+        rem = individual.get("remainingPercent")
+        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+            percents.append(max(0.0, min(100.0, 100.0 - float(rem))))
+    return max(percents) if percents else None
+
+
+def parse_codex_candidates(rate_limits_result: dict[str, Any]) -> list[ResetCandidate]:
+    """Convert a Codex ``account/rateLimits/read`` result into reset candidates."""
+    used_percent = codex_max_used_percent(rate_limits_result)
+    summary = rate_limits_result.get("rateLimitResetCredits")
+    if not isinstance(summary, dict):
+        return []
+    raw_credits = summary.get("credits")
+    if not isinstance(raw_credits, list):
+        return []
+
+    candidates: list[ResetCandidate] = []
+    for item in raw_credits:
+        if not isinstance(item, dict):
+            continue
+        credit_id = item.get("id")
+        status = str(item.get("status") or "unknown")
+        reset_type = str(item.get("resetType") or "unknown")
+        title = str(item.get("title") or "Codex reset")
+        expires_at = parse_epoch_seconds_utc(item.get("expiresAt"))
+
+        ineligible_reason: str | None = None
+        if not isinstance(credit_id, str) or not credit_id.strip():
+            ineligible_reason = "missing_credit_id"
+            credit_id = ""
+        elif status != "available":
+            ineligible_reason = f"status_{status}"
+        elif reset_type != "codexRateLimits":
+            ineligible_reason = f"unsupported_reset_type_{reset_type}"
+
+        candidates.append(
+            ResetCandidate(
+                provider="codex",
+                credit_id=credit_id.strip(),
+                label=title,
+                status=status,
+                expires_at=expires_at,
+                usable_now=ineligible_reason is None,
+                used_percent=used_percent,
+                scope_key="codex:all",
+                ineligible_reason=ineligible_reason,
+                resets_left=1,
+            )
+        )
+    return candidates
+
+
+class CodexAppServerRpc:
+    """Minimal JSON-RPC client for one ``codex app-server`` subprocess."""
+
+    def __init__(
+        self,
+        binary: str = "codex",
+        codex_home: str | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.binary = binary
+        self.codex_home = codex_home
+        self.timeout = timeout
+
+    def _call(self, method: str, params: Any) -> dict[str, Any]:
+        env = os.environ.copy()
+        if self.codex_home:
+            env["CODEX_HOME"] = self.codex_home
+        try:
+            proc = subprocess.Popen(
+                [self.binary, "app-server"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except OSError as exc:
+            raise ProviderError(f"failed to start `{self.binary} app-server`: {exc}") from exc
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        deadline = time.monotonic() + self.timeout
+        buffer = b""
+
+        def send(payload: dict[str, Any]) -> None:
+            line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError as exc:
+                raise ProviderError(f"failed writing to codex app-server: {exc}") from exc
+
+        def read_response(expected_id: int) -> dict[str, Any]:
+            nonlocal buffer
+            fd = proc.stdout.fileno()
+            while True:
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict) or msg.get("id") != expected_id:
+                        continue
+                    if "error" in msg and msg["error"] is not None:
+                        err = msg["error"]
+                        detail = (
+                            err.get("message")
+                            if isinstance(err, dict) and err.get("message")
+                            else str(err)
+                        )
+                        raise ProviderError(f"codex RPC `{method}` failed: {detail}")
+                    result = msg.get("result")
+                    if not isinstance(result, dict):
+                        raise ProviderError(f"codex RPC `{method}` returned non-object result")
+                    return result
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProviderError(
+                        f"codex app-server timed out after {self.timeout:g}s waiting for `{method}`"
+                    )
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    raise ProviderError(
+                        f"codex app-server timed out after {self.timeout:g}s waiting for `{method}`"
+                    )
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    suffix = f": {stderr_text[:300]}" if stderr_text else ""
+                    raise ProviderError(f"codex app-server exited before answering `{method}`{suffix}")
+                buffer += chunk
+
+        try:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "limit-reset-guard", "version": "0.1.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            read_response(1)
+            send({"jsonrpc": "2.0", "method": "initialized"})
+            send({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+            return read_response(2)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def read_rate_limits(self) -> dict[str, Any]:
+        return self._call("account/rateLimits/read", None)
+
+    def consume_reset_credit(self, credit_id: str, idempotency_key: str) -> str:
+        result = self._call(
+            "account/rateLimitResetCredit/consume",
+            {"creditId": credit_id, "idempotencyKey": idempotency_key},
+        )
+        outcome = result.get("outcome")
+        if not isinstance(outcome, str):
+            raise ProviderError("codex consume response missing `outcome`")
+        return outcome
+
+
+class CodexBackend:
+    name = "codex"
+
+    def __init__(self, rpc: CodexAppServerRpc) -> None:
+        self.rpc = rpc
+
+    def list_candidates(self, now: datetime) -> list[ResetCandidate]:
+        _ = now
+        return parse_codex_candidates(self.rpc.read_rate_limits())
+
+    def redeem(self, candidate: ResetCandidate) -> str:
+        if not candidate.credit_id:
+            raise ProviderError("refusing to redeem Codex credit without explicit creditId")
+        key = deterministic_idempotency_key("codex", candidate.credit_id)
+        return self.rpc.consume_reset_credit(candidate.credit_id, key)
+
+
+# ---------------------------------------------------------------------------
+# Claude backend (direct Anthropic OAuth HTTP API)
+# ---------------------------------------------------------------------------
+
+
+def claude_grant_kind(grant: dict[str, Any]) -> str:
+    if grant.get("gives_back_weekly"):
+        return "fable"
+    declared = grant.get("type")
+    if declared in ("session", "weekly", "full"):
+        return str(declared)
+    clears = grant.get("clears")
+    clears_list = clears if isinstance(clears, list) else []
+    has_session = "five_hour" in clears_list
+    has_other = any(item != "five_hour" for item in clears_list)
+    if has_session and not has_other:
+        return "session"
+    if has_other and not has_session:
+        return "weekly"
+    return "full"
+
+
+def claude_grant_used_percent(grant: dict[str, Any], usage_body: dict[str, Any]) -> float | None:
+    """Determine current utilization percentage for the windows a Claude grant clears."""
+    clears = [c for c in (grant.get("clears") or []) if isinstance(c, str)]
+    percent_used = grant.get("percent_used")
+    values: list[float] = []
+
+    if isinstance(percent_used, dict):
+        target_keys = [k for k in clears if k in percent_used] or list(percent_used.keys())
+        for key in target_keys:
+            val = percent_used.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                values.append(float(val))
+    if values:
+        return max(values)
+
+    # Fallback to top-level usage windows if grant omitted percent_used.
+    fallback_keys: list[str] = []
+    if clears:
+        for item in clears:
+            if item == "five_hour":
+                fallback_keys.append("five_hour")
+            elif item.startswith("seven_day"):
+                fallback_keys.append("seven_day")
+    else:
+        kind = claude_grant_kind(grant)
+        if kind == "session":
+            fallback_keys = ["five_hour"]
+        elif kind in ("weekly", "fable"):
+            fallback_keys = ["seven_day"]
+        else:
+            fallback_keys = ["five_hour", "seven_day"]
+
+    for key in fallback_keys:
+        window = usage_body.get(key)
+        if isinstance(window, dict):
+            util = window.get("utilization")
+            if isinstance(util, (int, float)) and not isinstance(util, bool):
+                values.append(float(util))
+    return max(values) if values else None
+
+
+def parse_claude_candidates(usage_body: dict[str, Any], now: datetime) -> list[ResetCandidate]:
+    """Convert Anthropic ``/api/oauth/usage?cedar_ember=1`` body into reset candidates."""
+    block = usage_body.get("cedar_ember")
+    if not isinstance(block, dict) or not block.get("eligible"):
+        return []
+    grants = block.get("grants")
+    if not isinstance(grants, list):
+        return []
+
+    at_limit = bool(block.get("at_limit"))
+    cooldown_until = parse_iso_utc(block.get("cooldown_until"))
+    in_cooldown = cooldown_until is not None and cooldown_until > now
+
+    candidates: list[ResetCandidate] = []
+    for grant in grants:
+        if not isinstance(grant, dict):
+            continue
+        grant_id = grant.get("id")
+        resets_left = grant.get("resets_left")
+        kind = claude_grant_kind(grant)
+        label = str(grant.get("label") or CLAUDE_RESET_LABELS.get(kind, "Claude reset"))
+        expires_at = parse_iso_utc(grant.get("ends_at"))
+        used_percent = claude_grant_used_percent(grant, usage_body)
+
+        clears = sorted(str(c) for c in (grant.get("clears") or []) if isinstance(c, str))
+        scope_key = f"claude:{','.join(clears) if clears else kind}"
+
+        ineligible_reason: str | None = None
+        if not isinstance(grant_id, str) or not CLAUDE_GRANT_ID_RE.match(grant_id):
+            ineligible_reason = "malformed_grant_id"
+            grant_id = str(grant_id or "")
+        elif not isinstance(resets_left, int) or isinstance(resets_left, bool) or resets_left <= 0:
+            ineligible_reason = "no_resets_left"
+            resets_left = 0
+        elif in_cooldown:
+            ineligible_reason = "cooldown"
+        elif grant.get("paused") is True:
+            ineligible_reason = "paused"
+        elif grant.get("usable_now") is not True:
+            unavail = grant.get("unavailable_reason")
+            ineligible_reason = str(unavail) if unavail else "not_usable_now"
+        elif grant.get("blocking"):
+            ineligible_reason = f"blocked ({','.join(str(x) for x in grant['blocking'])})"
+        elif grant.get("use_requires_limit") is True and not at_limit:
+            ineligible_reason = "requires_limit"
+
+        candidates.append(
+            ResetCandidate(
+                provider="claude",
+                credit_id=grant_id,
+                label=f"{CLAUDE_RESET_LABELS.get(kind, kind)} ({label})"
+                if label != CLAUDE_RESET_LABELS.get(kind)
+                else label,
+                status="available" if ineligible_reason is None else "unavailable",
+                expires_at=expires_at,
+                usable_now=ineligible_reason is None,
+                used_percent=used_percent,
+                scope_key=scope_key,
+                ineligible_reason=ineligible_reason,
+                resets_left=resets_left,
+            )
+        )
+    return candidates
+
+
+def detect_claude_version(override: str | None = None) -> str:
+    if override and override.strip():
+        return override.strip()
+    try:
+        out = subprocess.check_output(["claude", "--version"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+        token = out.strip().split()[0]
+        if token:
+            return token
+    except (OSError, subprocess.SubprocessError, IndexError):
+        pass
+    return CLAUDE_DEFAULT_VERSION
+
+
+def resolve_claude_paths(
+    config_dir: str | None = None,
+    account_config: str | None = None,
+) -> tuple[Path, Path]:
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    explicit_dir = config_dir or (env_dir.strip() if env_dir and env_dir.strip() else None)
+    base_dir = Path(explicit_dir).expanduser() if explicit_dir else Path.home() / ".claude"
+    creds_path = base_dir / ".credentials.json"
+    if account_config:
+        acct_path = Path(account_config).expanduser()
+    elif explicit_dir:
+        acct_path = base_dir / ".claude.json"
+    else:
+        acct_path = Path.home() / ".claude.json"
+    return creds_path, acct_path
+
+
+def default_http_json(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any] | None,
+    timeout: float,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers = dict(headers)
+    if data is not None:
+        req_headers["content-type"] = "application/json"
+    request = Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            payload = json.load(response)
+            if not isinstance(payload, dict):
+                raise ProviderError(f"unexpected non-object JSON response from {url}")
+            return status, payload
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ProviderError(f"Claude authentication rejected (HTTP {exc.code}); re-login or refresh token") from exc
+        if exc.code == 429:
+            raise ProviderError("Claude rate-limited the request (HTTP 429)") from exc
+        raise ProviderError(f"Claude API returned HTTP {exc.code}") from exc
+    except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        raise ProviderError(f"Claude API request failed: {exc}") from exc
+
+
+CLAUDE_CLAIM_OUTCOMES = {
+    "reset": "reset",
+    "not_limited": "nothingToReset",
+    "already_used": "alreadyRedeemed",
+    "ineligible": "noCredit",
+}
+
+
+class ClaudeBackend:
+    name = "claude"
+
+    def __init__(
+        self,
+        *,
+        credentials_path: Path,
+        account_config_path: Path,
+        version: str,
+        timeout: float = 20.0,
+        http_json: Callable[
+            [str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, dict[str, Any]]
+        ] = default_http_json,
+    ) -> None:
+        self.credentials_path = credentials_path
+        self.account_config_path = account_config_path
+        self.version = version
+        self.timeout = timeout
+        self.http_json = http_json
+
+    def _headers(self, token: str) -> dict[str, str]:
+        return {
+            "authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "user-agent": f"claude-cli/{self.version} (external, cli)",
+        }
+
+    def _read_access_token(self) -> str:
+        try:
+            raw = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            hint = (
+                " (macOS Keychain logins are not file-backed)"
+                if sys.platform == "darwin"
+                else ""
+            )
+            raise ProviderError(
+                f"Claude credentials not found at {self.credentials_path}{hint}"
+            ) from exc
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProviderError(f"could not read Claude credentials: {exc}") from exc
+        token = (raw.get("claudeAiOauth") or {}).get("accessToken") if isinstance(raw, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise ProviderError("Claude OAuth access token missing; sign in to Claude")
+        return token.strip()
+
+    def _read_org_uuid(self) -> str:
+        try:
+            raw = json.loads(self.account_config_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise ProviderError(f"Claude account config not found at {self.account_config_path}") from exc
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProviderError(f"could not read Claude account config: {exc}") from exc
+        org = (raw.get("oauthAccount") or {}).get("organizationUuid") if isinstance(raw, dict) else None
+        if not isinstance(org, str) or not org.strip():
+            raise ProviderError("Claude organizationUuid missing; sign in to Claude")
+        return org.strip()
+
+    def list_candidates(self, now: datetime) -> list[ResetCandidate]:
+        token = self._read_access_token()
+        url = f"{CLAUDE_API_BASE}/api/oauth/usage?cedar_ember=1&skip_spend=1"
+        _, body = self.http_json("GET", url, self._headers(token), None, self.timeout)
+        return parse_claude_candidates(body, now)
+
+    def redeem(self, candidate: ResetCandidate) -> str:
+        if not CLAUDE_GRANT_ID_RE.match(candidate.credit_id):
+            raise ProviderError(f"refusing to redeem malformed Claude grant id: {candidate.credit_id!r}")
+        token = self._read_access_token()
+        org_uuid = self._read_org_uuid()
+        request_id = deterministic_idempotency_key(
+            "claude", org_uuid, candidate.credit_id, str(candidate.resets_left)
+        )
+        if not CLAUDE_REQUEST_ID_RE.match(request_id):
+            raise ProviderError("generated invalid Claude request_id")
+        url = f"{CLAUDE_API_BASE}/api/organizations/{quote(org_uuid, safe='')}/reset_rate_limits"
+        _, body = self.http_json(
+            "POST",
+            url,
+            self._headers(token),
+            {
+                "program": CLAUDE_PROGRAM,
+                "grant_id": candidate.credit_id,
+                "request_id": request_id,
+            },
+            self.timeout,
+        )
+        result = body.get("result")
+        if result == "cooldown":
+            raise ProviderError("Claude resets are cooling down")
+        if result == "unavailable":
+            raise ProviderError("Claude could not confirm the reset (unavailable)")
+        if isinstance(result, str) and result in CLAUDE_CLAIM_OUTCOMES:
+            return CLAUDE_CLAIM_OUTCOMES[result]
+        raise ProviderError(f"Claude returned unexpected claim result: {result!r}")
+
+
+# ---------------------------------------------------------------------------
+# CLI formatting & entry point
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Inspect Codex and Claude banked rate-limit resets and optionally redeem "
+            "ones expiring within a threshold. Dry-run by default."
+        )
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("all", "codex", "claude"),
+        default="all",
+        help="Which provider(s) to check (default: all).",
+    )
+    parser.add_argument(
+        "--within",
+        default="30m",
+        help="Redeem credits expiring within this duration, e.g. 15m, 2h, 1d (default: 30m).",
+    )
+    parser.add_argument(
+        "--min-used",
+        type=float,
+        default=1.0,
+        help="Minimum window usage %% required to redeem; 0 allows resetting unused windows (default: 1).",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually redeem eligible expiring credits. Without this flag, runs in dry-run mode.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--codex-bin",
+        default="codex",
+        help="Path to the codex CLI binary (default: codex).",
+    )
+    parser.add_argument(
+        "--codex-home",
+        default=None,
+        help="Override CODEX_HOME for codex app-server.",
+    )
+    parser.add_argument(
+        "--claude-config-dir",
+        default=None,
+        help="Claude config directory containing .credentials.json (default: $CLAUDE_CONFIG_DIR or ~/.claude).",
+    )
+    parser.add_argument(
+        "--claude-account-config",
+        default=None,
+        help="Path to .claude.json containing oauthAccount (default: ~/.claude.json).",
+    )
+    parser.add_argument(
+        "--claude-version",
+        default=None,
+        help="Override claude-cli version header (default: detected from `claude --version`).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=20.0,
+        help="Per-provider network/RPC timeout in seconds (default: 20).",
+    )
+    return parser
+
+
+def render_text(reports: list[ProviderReport], *, apply: bool, within: timedelta, min_used: float) -> str:
+    mode = "APPLY" if apply else "DRY-RUN"
+    lines = [
+        f"mode: {mode} | within: {format_duration(int(within.total_seconds()))} | min_used: {min_used:g}%"
+    ]
+    for report in reports:
+        lines.append("")
+        lines.append(f"[{report.provider}]")
+        if report.error is not None:
+            lines.append(f"  ERROR: {report.error}")
+            continue
+        if not report.decisions:
+            lines.append("  no banked reset credits")
+            continue
+        for d in report.decisions:
+            exp_dt = parse_iso_utc(d.expires_at)
+            exp_str = format_local_time(exp_dt)
+            rem_str = (
+                f"in {format_duration(d.remaining_seconds)}"
+                if d.remaining_seconds is not None and d.remaining_seconds > 0
+                else (
+                    f"expired {format_duration(-d.remaining_seconds)} ago"
+                    if d.remaining_seconds is not None
+                    else "no expiry"
+                )
+            )
+            used_str = f"{d.used_percent:g}% used" if d.used_percent is not None else "usage unknown"
+            outcome_str = f" | outcome={d.outcome}" if d.outcome else ""
+            lines.append(
+                f"  - {d.action.upper()}: {d.label} [{d.credit_id}] | "
+                f"expires {exp_str} ({rem_str}) | {used_str} | {d.reason}{outcome_str}"
+            )
+    return "\n".join(lines)
+
+
+def render_json(
+    reports: list[ProviderReport],
+    *,
+    now: datetime,
+    apply: bool,
+    within: timedelta,
+    min_used: float,
+) -> str:
+    payload = {
+        "checked_at": now.isoformat(),
+        "mode": "apply" if apply else "dry_run",
+        "within_seconds": int(within.total_seconds()),
+        "min_used_percent": min_used,
+        "providers": [
+            {
+                "provider": r.provider,
+                "ok": r.ok,
+                "error": r.error,
+                "credits": [
+                    {
+                        "credit_id": d.credit_id,
+                        "label": d.label,
+                        "expires_at": d.expires_at,
+                        "remaining_seconds": d.remaining_seconds,
+                        "used_percent": d.used_percent,
+                        "action": d.action,
+                        "reason": d.reason,
+                        "outcome": d.outcome,
+                    }
+                    for d in r.decisions
+                ],
+            }
+            for r in reports
+        ],
+    }
+    return json.dumps(payload, indent=2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        within = parse_duration(args.within)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.min_used < 0 or args.min_used > 100:
+        parser.error("--min-used must be between 0 and 100")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    backends: list[ProviderBackend] = []
+    if args.provider in ("all", "codex"):
+        backends.append(
+            CodexBackend(
+                CodexAppServerRpc(
+                    binary=args.codex_bin,
+                    codex_home=args.codex_home,
+                    timeout=args.timeout,
+                )
+            )
+        )
+    if args.provider in ("all", "claude"):
+        creds_path, acct_path = resolve_claude_paths(
+            config_dir=args.claude_config_dir,
+            account_config=args.claude_account_config,
+        )
+        backends.append(
+            ClaudeBackend(
+                credentials_path=creds_path,
+                account_config_path=acct_path,
+                version=detect_claude_version(args.claude_version),
+                timeout=args.timeout,
+            )
+        )
+
+    now = datetime.now(timezone.utc)
+    reports = [
+        evaluate_and_run(
+            backend,
+            now=now,
+            within=within,
+            min_used=args.min_used,
+            apply=args.apply,
+        )
+        for backend in backends
+    ]
+
+    if args.json:
+        print(render_json(reports, now=now, apply=args.apply, within=within, min_used=args.min_used))
+    else:
+        print(render_text(reports, apply=args.apply, within=within, min_used=args.min_used))
+
+    return 0 if all(r.ok for r in reports) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
