@@ -3,6 +3,9 @@
 
 Refused: a foreground command that sleeps >= LIMIT seconds in total, or an unbounded sleep loop. Settling a device or server
 for a few seconds, bounded short polls, and commands run with run_in_background are untouched.
+
+Changed: Claude Code gives a command that contains `<` (heredoc, redirect) a stdin that never ends, so a stray `cat` or
+`powershell.exe` hangs. Such a command starts with an empty stdin instead; its own redirects still apply.
 """
 import json,re,sys
 MSG=("This would block the shell on a sleep of 30 s or more. Wait with the harness instead:\n"
@@ -31,7 +34,7 @@ def count(head):
 def seconds(c):
     """Longest total sleep of the command in seconds; inf for an unbounded loop."""
     c=strip(c); tot=0; stack=[]
-    for m in re.finditer(r'(?:^|(?<=[;&|\n({]))\s*(?:do\s+|then\s+|else\s+)?((?:for|while|until)\b[^\n;]*(?:;\s*do\b|\n\s*do\b)?)|(?:^|(?<=[;&|\n(\s]))sleep\s+(\d*\.?\d+)([smhd]?)(?=[\s;&|)]|$)|(?:^|(?<=[;&|\n\s]))(done)\b',c):
+    for m in re.finditer(r'(?:^|(?<=[;&|\n({])|(?<=\bdo)|(?<=\bthen)|(?<=\belse))\s*(?:do\s+|then\s+|else\s+)?((?:for|while|until)\b[^\n;]*(?:;\s*do\b|\n\s*do\b)?)|(?:^|(?<=[;&|\n(\s]))sleep\s+(\d*\.?\d+)([smhd]?)(?=[\s;&|)]|$)|(?:^|(?<=[;&|\n\s]))(done)\b',c):
         if m[1]: stack.append(count(m[1]))
         elif m[4]: stack and stack.pop()
         else:
@@ -43,6 +46,9 @@ def seconds(c):
     return min(tot,float(lim[1])) if lim else tot
 def main():
     i=json.load(sys.stdin).get('tool_input') or {}
-    if i.get('run_in_background') or seconds(i.get('command') or '')<LIMIT: return
-    print(json.dumps(dict(hookSpecificOutput=dict(hookEventName='PreToolUse',permissionDecision='deny',permissionDecisionReason=MSG))))
+    c=i.get('command') or ''
+    if not i.get('run_in_background') and seconds(c)>=LIMIT: o=dict(permissionDecision='deny',permissionDecisionReason=MSG)
+    elif '<' in c: o=dict(updatedInput={**i,'command':'exec </dev/null\n'+c})
+    else: return
+    print(json.dumps(dict(hookSpecificOutput=dict(hookEventName='PreToolUse',**o))))
 if __name__=='__main__': main()

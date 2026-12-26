@@ -75,7 +75,7 @@ Standalone CLI tools linked into `~/.local/bin/` by `./install.sh`:
 
 ## Hooks (`hooks/`)
 
-- [`hooks/no-shell-polling.py`](hooks/no-shell-polling.py): Claude Code `PreToolUse` hook. It refuses foreground commands that sleep for 30 s or more, and tells the agent to use a background task instead, so the thread stays free for messages and other work. Tests: [`hooks/test_no_shell_polling.py`](hooks/test_no_shell_polling.py). Enable it in `~/.claude/settings.json`. The file check matters: Claude Code blocks every command when a hook exits with 2, as Python does for a missing script.
+- [`hooks/no-shell-polling.py`](hooks/no-shell-polling.py): Claude Code `PreToolUse` hook. It refuses foreground commands that sleep for 30 s or more, and tells the agent to use a background task instead, so the thread stays free for messages and other work. It also gives commands that contain `<` an empty stdin: Claude Code leaves stdin open for them, and a stray `cat` then hangs. Tests: [`hooks/test_no_shell_polling.py`](hooks/test_no_shell_polling.py). Enable it in `~/.claude/settings.json`. The file check matters: Claude Code blocks every command when a hook exits with 2, as Python does for a missing script.
 
   ```json
   "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "f=/path/to/agent-skills/hooks/no-shell-polling.py; [ -f \"$f\" ] && python3 \"$f\"; exit 0", "timeout": 5}]}]}
