@@ -23,11 +23,11 @@ Findings from benchmark runs (mock CI and build logs, 120 runs, list prices). Th
 
 ### council
 
-Triggered by "council". Runs three reviewers in parallel, one flagship model from each of three providers (default Claude Opus, GPT Sol, Gemini 4 Neon). Each one works in its own T3 worktree. The coordinator triages each result as it arrives and hands fixes to an implementation subagent. Review rounds repeat until every reviewer is satisfied, and the coordinator keeps scope from growing. The scores for each round go in the PR description.
+Triggered by "council". Runs three reviewers in parallel, one flagship model from each of three providers (default Claude Opus, GPT Sol, Gemini 4 Neon). Each one works in its own T3 worktree. The coordinator triages each result as it arrives and hands fixes to an implementation subagent. Each review has 15 minutes on a fixed commit. After fixes, only the delegates whose blocking findings were fixed check the delta. The council ends when no blocking finding is open, or after three rounds. The scores for each round go in the PR description.
 
 - [`SKILL.md`](skills/council/SKILL.md): the whole procedure.
 
-Adapted from the council skill in Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/council) (MIT, see [`skills/council/LICENSE`](skills/council/LICENSE)). Changes from the original: reviewers run in isolated worktrees, a dedicated subagent applies fixes, and the default Gemini model is Gemini 4 Neon.
+Adapted from the council skill in Theo Browne's [tstack](https://github.com/t3dotgg/tstack/tree/main/skills/council) (MIT, see [`skills/council/LICENSE`](skills/council/LICENSE)). Changes from the original: rounds are bounded, reviewers run in isolated worktrees, a dedicated subagent applies fixes, and the default Gemini model is Gemini 4 Neon.
 
 ### quick-council
 
@@ -72,6 +72,14 @@ Inspects banked Codex and Claude rate-limit reset credits, redeems credits about
 Standalone CLI tools linked into `~/.local/bin/` by `./install.sh`:
 
 - [`bin/limit-reset`](bin/limit-reset): inspect and safely redeem expiring Codex/Claude banked rate-limit resets.
+
+## Hooks (`hooks/`)
+
+- [`hooks/no-shell-polling.py`](hooks/no-shell-polling.py): Claude Code `PreToolUse` hook. It refuses foreground commands that sleep for 30 s or more, and tells the agent to use a background task instead, so the thread stays free for messages and other work. Tests: [`hooks/test_no_shell_polling.py`](hooks/test_no_shell_polling.py). Enable it in `~/.claude/settings.json`. The file check matters: Claude Code blocks every command when a hook exits with 2, as Python does for a missing script.
+
+  ```json
+  "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "f=/path/to/agent-skills/hooks/no-shell-polling.py; [ -f \"$f\" ] && python3 \"$f\"; exit 0", "timeout": 5}]}]}
+  ```
 
 ## Install
 

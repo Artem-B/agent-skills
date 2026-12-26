@@ -18,14 +18,14 @@ A quick model in its own T3 thread runs the command, waits for it, reads the out
    | target | when |
    |---|---|
    | `{"providerInstanceId": "claudeAgent", "model": "claude-haiku-5-5", "options": {"effort": "medium"}}` | default: best quality for the price |
-   | `{"providerInstanceId": "codex", "model": "gpt-6-luna", "options": {"reasoningEffort": "medium"}}` | bill the Codex account; cheapest, weaker on cascading build errors and summaries |
-   | `{"providerInstanceId": "antigravity", "model": "gemini-3.8-flash-medium"}` | spare Claude and Codex quota; uses the most tokens |
+   | `{"providerInstanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "low"}}` | bill the Codex account |
+   | `{"providerInstanceId": "antigravity", "model": "gemini-helium", "options": {"thought_level": "medium"}}` | spare Claude and Codex quota; uses the most tokens |
 
    If a target is refused, look up the current ids with `orchestrator_capabilities`.
 
 3. **Delegate and wait.** Call `delegate_task` with the target, the worker prompt as `task`, `runtimeMode: "full-access"`, a short `title`, and a `clientRequestId` you can reuse if you retry. Wait the way your harness supports:
    - **Claude Code:** `mode: "async"`. Carry on with other work, or end your turn. T3 delivers the result when the child finishes, then read it once with `task_status`.
-   - **Codex, Gemini and other harnesses:** `mode: "wait"` with `timeoutMs: 1800000`. The call blocks until the child finishes. If it returns `waitTimedOut`, block again with `t3_thread_wait` on its `childThreadId`.
+   - **Codex, Gemini and other harnesses:** `mode: "wait"`. The call blocks for at most 45 s. If it returns `waitTimedOut`, follow the `next` field of the result.
 
    Each request re-sends your whole context, so waiting is a single blocking call or a notification. Check status between other pieces of work, never in a loop.
 

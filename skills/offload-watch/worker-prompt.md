@@ -20,11 +20,11 @@ Report {report}. Leave out {noise}. Put the report first, one line per item, eac
 
 ## Rules
 
-- Do the work yourself with your own shell and file tools. T3 tools and subagents are off-limits.
+- Do the work yourself with your own shell and file tools. T3 tools (except `t3_background_wait`) and subagents are off-limits.
 - Write only inside {dir}. Read only what the job needs.
 
 ## Efficiency
 
 Every tool call re-sends your whole context, so make few of them.
-- To run a command: start it once as `cd {dir} && rm -f offload.exit && ( ({cmd}) > offload.log 2>&1; echo $? > offload.exit )`. If your shell returns before it finishes, wait with one blocking command: `until [ -f {dir}/offload.exit ]; do sleep 30; done`.
+- To run a command: start it once as `cd {dir} && rm -f offload.exit && ( ({cmd}) > offload.log 2>&1; echo $? > offload.exit )`. In Claude Code, run that command with `run_in_background: true`, call `t3_background_wait` with its task ID, and end your turn: you are woken when it finishes. Elsewhere, if your shell returns before it finishes, wait with one blocking command: `until [ -f {dir}/offload.exit ]; do sleep 30; done`.
 - Analyze the saved output or file in one or two scripted passes (grep, awk or python) that print only what you need. Don't page through it or print large chunks.

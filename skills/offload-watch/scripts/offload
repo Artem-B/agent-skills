@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-MODELS = {"claude": "claude-haiku-5-5", "codex": "gpt-6-luna"}
+MODELS = {"claude": "claude-haiku-5-5", "codex": "gpt-6.2-sol"}
 
 PROMPT = """Read {src}. {what}
 
